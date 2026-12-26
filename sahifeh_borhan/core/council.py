@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .knowledge import AGENT_EN_ROLES, NahjKnowledgeBase
 from .providers import PROVIDER_PRESETS, ProviderConfig, UniversalLLMClient
@@ -203,8 +203,45 @@ class SahifehCouncil:
             )
 
         client = UniversalLLMClient(cfg)
-        perspectives: List[AgentPerspective] = []
+        system, user, perspectives = self._synthesis_prompts(
+            client, question, tone, multi_step, trace, scores, citations
+        )
+        final_answer = client.complete(system, user)
+        return CouncilResponse(
+            question=question,
+            answer=final_answer,
+            tone=tone,
+            provider=cfg.provider,
+            model=cfg.model,
+            trace=trace,
+            activated_edges=edges,
+            agent_scores=scores,
+            perspectives=perspectives,
+            citations=citations,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
 
+    def stream_answer(
+        self, question: str, provider_config: ProviderConfig,
+        tone: str = "classical", multi_step: bool = True,
+    ) -> Iterator[str]:
+        """Only the final synthesis is public, not intermediate specialist replies."""
+        client = UniversalLLMClient(provider_config)
+        if client.preset.protocol == "offline":
+            yield self.ask(question, provider_config, tone, multi_step).answer
+            return
+        trace, _, scores = self.route_tree(question)
+        citations = self.kb.search_citations(question, agent_ids=trace, limit=5)
+        system, user, _ = self._synthesis_prompts(
+            client, question, tone, multi_step, trace, scores, citations
+        )
+        yield from client.stream_generate(system, user)
+
+    def _synthesis_prompts(
+        self, client: UniversalLLMClient, question: str, tone: str, multi_step: bool,
+        trace: List[int], scores: Dict[int, float], citations: List[Dict[str, Any]],
+    ) -> Tuple[str, str, List[AgentPerspective]]:
+        perspectives: List[AgentPerspective] = []
         # Bottom-up specialist deliberations (if multi_step enabled)
         specialist_ids = [aid for aid in trace if aid != 1]
         if multi_step:
@@ -227,18 +264,4 @@ class SahifehCouncil:
             f"پرسش کاربر:\n{question}\n\n"
             "لطفاً پاسخی جامع، روشن، عمیق و مستند به نهج‌البلاغه ارائه بده."
         )
-        final_answer = client.complete(synth_sys, synth_user)
-
-        return CouncilResponse(
-            question=question,
-            answer=final_answer,
-            tone=tone,
-            provider=cfg.provider,
-            model=cfg.model,
-            trace=trace,
-            activated_edges=edges,
-            agent_scores=scores,
-            perspectives=perspectives,
-            citations=citations,
-            elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
-        )
+        return synth_sys, synth_user, perspectives

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 try:
     from dotenv import load_dotenv
 except ImportError:
@@ -11,6 +12,7 @@ except ImportError:
         return False
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
@@ -113,17 +115,24 @@ async def api_provider_test(req: ProviderOverrides) -> Dict[str, Any]:
     return UniversalLLMClient(cfg).ping()
 
 
-@app.post("/api/chat")
-async def api_chat(req: ChatRequest) -> Dict[str, Any]:
+def _chat_config(req: ChatRequest) -> ProviderConfig:
     env_cfg = resolve_config_from_env()
     ov = req.provider_config
-    cfg = ProviderConfig(
-        provider=(ov.provider if ov and ov.provider else env_cfg.provider),
-        api_key=(ov.api_key if ov and ov.api_key else env_cfg.api_key),
-        base_url=(ov.base_url if ov and ov.base_url else env_cfg.base_url),
-        model=(ov.model if ov and ov.model else env_cfg.model),
-        temperature=(ov.temperature if ov else env_cfg.temperature),
+    if not ov:
+        return env_cfg
+    # Resolve the selected provider's defaults before applying endpoint overrides.
+    return ProviderConfig(
+        provider=ov.provider or env_cfg.provider,
+        api_key=ov.api_key or "",
+        base_url=ov.base_url or "",
+        model=ov.model or "",
+        temperature=ov.temperature,
     ).resolved()
+
+
+@app.post("/api/chat")
+async def api_chat(req: ChatRequest) -> Dict[str, Any]:
+    cfg = _chat_config(req)
     try:
         res = _COUNCIL.ask(req.message, provider_config=cfg, tone=req.tone, multi_step=req.multi_step)
         return res.to_dict()
@@ -131,3 +140,27 @@ async def api_chat(req: ChatRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"LLM provider error ({cfg.provider}): {exc}") from exc
+
+
+@app.post("/api/council/stream")
+async def api_council_stream(req: ChatRequest) -> StreamingResponse:
+    cfg = _chat_config(req)
+    ov = req.provider_config
+    if ov and ov.base_url and not ov.api_key and cfg.api_key:
+        if cfg.base_url != ProviderConfig(provider=cfg.provider).resolved().base_url:
+            raise HTTPException(400, "Supply a runtime key for a different provider URL")
+
+    def events() -> Iterator[str]:
+        try:
+            for text in _COUNCIL.stream_answer(req.message, cfg, req.tone, req.multi_step):
+                yield "data: " + json.dumps({"delta": text}, ensure_ascii=False) + "\n\n"
+        except Exception:
+            # Provider exceptions can include credentials or request details.
+            yield 'data: {"error":"Provider stream failed"}\n\n'
+            return
+        yield 'data: {"done":true}\n\n'
+
+    return StreamingResponse(
+        events(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

@@ -9,8 +9,9 @@ Supports seamless plug-and-play connection to ANY local or remote LLM API key / 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 import requests
 
 
@@ -226,9 +227,8 @@ class UniversalLLMClient:
         self.cfg = config.resolved()
         self.preset = PROVIDER_PRESETS.get(self.cfg.provider, PROVIDER_PRESETS["custom"])
 
-    def complete(self, system_prompt: str, user_prompt: str) -> str:
-        proto = self.preset.protocol
-        if proto == "offline":
+    def _validate(self) -> None:
+        if self.preset.protocol == "offline":
             raise RuntimeError("Offline protocol is handled deterministically by the Knowledge Council.")
 
         if self.preset.requires_api_key and not self.cfg.api_key:
@@ -238,13 +238,55 @@ class UniversalLLMClient:
                 "or switch to a local provider ('ollama', 'lmstudio', 'vllm', 'offline')."
             )
 
+    def complete(self, system_prompt: str, user_prompt: str) -> str:
+        self._validate()
+        proto = self.preset.protocol
         if proto == "gemini":
             return self._call_gemini(system_prompt, user_prompt)
         if proto == "anthropic":
             return self._call_anthropic(system_prompt, user_prompt)
+        response = self._chat_request(system_prompt, user_prompt, stream=False)
+        response.raise_for_status()
+        data = response.json()
         if proto == "ollama":
-            return self._call_ollama(system_prompt, user_prompt)
-        return self._call_openai_compat(system_prompt, user_prompt)
+            return data.get("message", {}).get("content", "").strip()
+        return data["choices"][0]["message"]["content"].strip()
+
+    def stream_generate(self, system_prompt: str, user_prompt: str) -> Iterator[str]:
+        """Yield text as it arrives, preserving whitespace between tokens."""
+        proto = self.preset.protocol
+        if proto not in ("ollama", "openai"):
+            yield self.complete(system_prompt, user_prompt)
+            return
+
+        self._validate()
+        with self._chat_request(system_prompt, user_prompt, stream=True) as response:
+            response.raise_for_status()
+            # Small events must reach the caller before the default 512-byte buffer fills.
+            for line in response.iter_lines(chunk_size=1):
+                if not line:
+                    continue
+                if proto == "openai":
+                    if not line.startswith(b"data:"):
+                        continue
+                    line = line[5:].strip()
+                    if line == b"[DONE]":
+                        return
+                data = json.loads(line)
+                if "error" in data:
+                    raise RuntimeError("Provider returned a streaming error")
+                if proto == "ollama":
+                    text = data.get("message", {}).get("content")
+                else:
+                    choices = data.get("choices")
+                    if not choices:
+                        continue
+                    text = choices[0].get("delta", {}).get("content")
+                if text:
+                    yield text
+                if proto == "ollama" and data.get("done"):
+                    return
+        raise RuntimeError("Provider stream ended before completion")
 
     def _call_gemini(self, system_prompt: str, user_prompt: str) -> str:
         url = f"{self.cfg.base_url}/models/{self.cfg.model}:generateContent"
@@ -285,45 +327,29 @@ class UniversalLLMClient:
         blocks = [b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"]
         return "\n".join(blocks).strip()
 
-    def _call_ollama(self, system_prompt: str, user_prompt: str) -> str:
-        url = f"{self.cfg.base_url}/api/chat"
-        headers = {"Content-Type": "application/json", **self.cfg.extra_headers}
-        if self.cfg.api_key:
-            headers["Authorization"] = f"Bearer {self.cfg.api_key}"
-        payload = {
-            "model": self.cfg.model,
-            "stream": False,
-            "options": {"temperature": self.cfg.temperature},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        r = requests.post(url, headers=headers, json=payload, timeout=self.cfg.timeout_s)
-        r.raise_for_status()
-        data = r.json()
-        return data.get("message", {}).get("content", "").strip()
-
-    def _call_openai_compat(self, system_prompt: str, user_prompt: str) -> str:
-        url = f"{self.cfg.base_url}/chat/completions"
+    def _chat_request(self, system_prompt: str, user_prompt: str, *, stream: bool) -> requests.Response:
+        ollama = self.preset.protocol == "ollama"
+        url = self.cfg.base_url + ("/api/chat" if ollama else "/chat/completions")
         headers = {"Content-Type": "application/json", **self.cfg.extra_headers}
         if self.cfg.api_key:
             headers["Authorization"] = f"Bearer {self.cfg.api_key}"
         if self.cfg.provider == "openrouter":
             headers.setdefault("HTTP-Referer", "https://github.com/arshiaseyedjalili/Sahifeh-Borhan")
             headers.setdefault("X-Title", "Sahifeh Borhan — Digital Soul of Nahj al-Balagha")
-        payload = {
+        payload: Dict[str, Any] = {
             "model": self.cfg.model,
-            "temperature": self.cfg.temperature,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
-        r = requests.post(url, headers=headers, json=payload, timeout=self.cfg.timeout_s)
-        r.raise_for_status()
-        data = r.json()
-        return data["choices"][0]["message"]["content"].strip()
+        if ollama:
+            payload["options"] = {"temperature": self.cfg.temperature}
+        else:
+            payload["temperature"] = self.cfg.temperature
+        if stream or ollama:
+            payload["stream"] = stream
+        return requests.post(url, headers=headers, json=payload, timeout=self.cfg.timeout_s, stream=stream)
 
     def ping(self) -> Dict[str, Any]:
         """Verify live connectivity to any configured local or cloud provider."""

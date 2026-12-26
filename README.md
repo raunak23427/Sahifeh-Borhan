@@ -90,6 +90,26 @@ Connect **any** local inference engine or cloud API key via `.env`, CLI flags, o
 
 ---
 
+### Stream a council answer
+
+POST the same JSON as `/api/chat` to `/api/council/stream`. For example, with a local
+Ollama model configured on the server, run
+
+```sh
+curl -N http://localhost:8051/api/council/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"What is justice?","provider_config":{"provider":"ollama"}}'
+```
+
+Each server-sent event contains a JSON object. Append each `delta` as received,
+including whitespace. A successful stream ends with `{"done":true}`. An `error`
+event means the answer is incomplete. Only the final synthesis streams. Set
+`multi_step` to `false` to skip the initial specialist calls.
+
+Ollama and OpenAI-compatible providers stream incrementally. Offline mode,
+Gemini and Anthropic return one complete chunk. Use `/api/chat` for the full
+response including citations and routing details.
+
 ## Next.js 15 Illuminated Sanctuary Studio
 
 <div align="center">
